@@ -73,6 +73,7 @@
     "test": "node --test test/quotaService.test.js"
   },
   "devDependencies": {
-    "@vscode/vsce": "^2.32.0"
+    "@vscode/vsce": "^3.3.2",
+    "ovsx": "^1.3.0"
   }
 }
