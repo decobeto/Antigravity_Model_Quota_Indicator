@@ -58,7 +58,7 @@ Then reload your IDE window (`Ctrl+Shift+P` -> `Developer: Reload Window`).
 1. Open Antigravity IDE.
 2. Open the Extensions sidebar (`Ctrl+Shift+X`).
 3. Click the `...` menu in the top right of the Extensions view.
-4. Click **Install from VSIX...** and select `antigravity-quota-status-1.2.0.vsix`.
+4. Click **Install from VSIX...** and select `antigravity-quota-status-1.2.1.vsix`.
 
 ---
 
