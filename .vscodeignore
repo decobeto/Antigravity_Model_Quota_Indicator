@@ -1,0 +1,7 @@
+.git/
+.github/
+.gitignore
+test/
+node_modules/
+*.vsix
+.DS_Store

@@ -1,14 +1,61 @@
-const vscode = require('vscode');
+let defaultVscode = null;
+try {
+  defaultVscode = require('vscode');
+} catch (e) {
+  // Running outside VS Code extension host (e.g. unit tests)
+}
+
+function clampPercentage(remainingFraction) {
+  const frac = typeof remainingFraction === 'number' && !Number.isNaN(remainingFraction)
+    ? remainingFraction
+    : 1;
+  return Math.max(0, Math.min(100, Math.round(frac * 100)));
+}
+
+/**
+ * Pick the most restrictive bucket within a model group (lowest remaining percentage).
+ * Handles both primary (5h + weekly) and fallback (per-model) bucket lists.
+ */
+function selectMostRestrictiveBucket(buckets) {
+  if (!Array.isArray(buckets) || buckets.length === 0) {
+    return null;
+  }
+
+  let chosen = null;
+  let chosenPct = Infinity;
+
+  for (const bucket of buckets) {
+    if (!bucket) continue;
+    const pct = clampPercentage(bucket.remainingFraction);
+
+    if (pct < chosenPct) {
+      chosen = bucket;
+      chosenPct = pct;
+    } else if (pct === chosenPct && chosen) {
+      // Tie-breaker: prefer 5h window or earlier valid reset time
+      if (bucket.window === '5h' && chosen.window !== '5h') {
+        chosen = bucket;
+      } else if (bucket.resetTime && !chosen.resetTime) {
+        chosen = bucket;
+      }
+    }
+  }
+
+  return chosen ? { bucket: chosen, pct: chosenPct } : null;
+}
 
 class QuotaStatusBar {
-  constructor() {
-    this.statusBarItem = vscode.window.createStatusBarItem(
-      vscode.StatusBarAlignment.Right,
+  constructor(vscodeApi = defaultVscode) {
+    this.vscode = vscodeApi;
+    this.statusBarItem = this.vscode.window.createStatusBarItem(
+      this.vscode.StatusBarAlignment.Right,
       100 // High priority in status bar
     );
     this.statusBarItem.command = 'antigravityQuota.showDetails';
     this.lastQuotaData = null;
     this.lastUserStatus = null;
+    this.lastUpdatedAt = null;
+    this.lastError = null;
   }
 
   /**
@@ -17,6 +64,10 @@ class QuotaStatusBar {
   formatTimeRemaining(resetTimeString) {
     if (!resetTimeString) return '';
     const resetDate = new Date(resetTimeString);
+    if (Number.isNaN(resetDate.getTime()) || resetDate.getFullYear() < 2020) {
+      return '';
+    }
+
     const now = new Date();
     const diffMs = resetDate - now;
 
@@ -40,58 +91,53 @@ class QuotaStatusBar {
   }
 
   /**
+   * Show non-alarming startup state while Antigravity backend (`agy` / `language_server`) initializes
+   */
+  showConnecting() {
+    this.statusBarItem.text = '$(sync~spin) Quota: Connecting...';
+    this.statusBarItem.tooltip = 'Waiting for local Antigravity server to initialize...';
+    this.statusBarItem.show();
+  }
+
+  /**
    * Update status bar item text, tooltip, and icons based on quota data
    */
-  update(quotaData, userStatus) {
+  update(quotaData, userStatus, options = {}) {
+    if (!options.keepTimestamp) {
+      this.lastUpdatedAt = new Date();
+    }
     this.lastQuotaData = quotaData;
     this.lastUserStatus = userStatus;
+    this.lastError = options.staleError ? { message: options.staleError, stale: true } : null;
 
-    if (!quotaData || !quotaData.groups || quotaData.groups.length === 0) {
+    if (!quotaData || !Array.isArray(quotaData.groups) || quotaData.groups.length === 0) {
       this.statusBarItem.text = '$(dashboard) Quota: N/A';
       this.statusBarItem.tooltip = 'Unable to load model quota information.';
       this.statusBarItem.show();
       return;
     }
 
-    const config = vscode.workspace.getConfiguration('antigravityQuota');
+    const config = this.vscode.workspace.getConfiguration('antigravityQuota');
     const showModelName = config.get('showModelName', true);
     const showCountdown = config.get('showCountdown', true);
 
     const parts = [];
 
     for (const group of quotaData.groups) {
-      const h5Bucket = group.buckets?.find(b => b.window === '5h') || group.buckets?.[0];
-      const weeklyBucket = group.buckets?.find(b =>
-        b.window === 'weekly' ||
-        b.window === '7d' ||
-        (b.displayName && b.displayName.toLowerCase().includes('weekly'))
-      );
+      const picked = selectMostRestrictiveBucket(group.buckets);
+      if (!picked) continue;
 
-      const h5Pct = h5Bucket ? Math.round((h5Bucket.remainingFraction ?? 1) * 100) : 100;
-      const weeklyPct = weeklyBucket ? Math.round((weeklyBucket.remainingFraction ?? 1) * 100) : 100;
-
-      // The effective quota is determined by whichever bucket is more restrictive
-      let pct = h5Pct;
-      let activeBucket = h5Bucket;
-
-      if (weeklyBucket && weeklyPct < h5Pct) {
-        pct = weeklyPct;
-        activeBucket = weeklyBucket;
-      }
-
-      if (!activeBucket) continue;
-
+      const { bucket: activeBucket, pct } = picked;
       const timeStr = this.formatTimeRemaining(activeBucket.resetTime);
 
       // Contextual status icon per model group
-      const groupMinPct = Math.min(h5Pct, weeklyPct);
       let icon = '$(shield)';
-      if (groupMinPct <= 20) icon = '$(warning)';
-      else if (groupMinPct <= 50) icon = '$(pulse)';
+      if (pct <= 20) icon = '$(warning)';
+      else if (pct <= 50) icon = '$(pulse)';
 
-      let groupLabel = group.displayName;
-      if (groupLabel.includes('Gemini')) groupLabel = 'Gemini';
-      else if (groupLabel.includes('Claude')) groupLabel = 'Claude/GPT';
+      let groupLabel = group.displayName || 'Models';
+      if (/gemini/i.test(groupLabel)) groupLabel = 'Gemini';
+      else if (/claude|gpt/i.test(groupLabel)) groupLabel = 'Claude/GPT';
 
       let partText = `${icon} `;
       if (showModelName) {
@@ -106,49 +152,103 @@ class QuotaStatusBar {
       parts.push(partText);
     }
 
-    // Set Status Bar Text
-    this.statusBarItem.text = parts.join(' | ');
+    const stalePrefix = options.staleError ? '$(history) ' : '';
+    this.statusBarItem.text = parts.length > 0
+      ? `${stalePrefix}${parts.join(' | ')}`
+      : '$(dashboard) Quota: N/A';
 
-    // Build Markdown Tooltip
-    const md = new vscode.MarkdownString();
+    this.statusBarItem.tooltip = this.buildTooltipMarkdown(quotaData, userStatus, options);
+    this.statusBarItem.show();
+  }
+
+  /**
+   * Preserve last valid percentages during transient polling failures (Stale-While-Error)
+   */
+  markStale(errorMsg) {
+    if (!this.lastQuotaData) {
+      this.showError(errorMsg);
+      return;
+    }
+    this.update(this.lastQuotaData, this.lastUserStatus, {
+      keepTimestamp: true,
+      staleError: errorMsg
+    });
+  }
+
+  /**
+   * Build rich Markdown tooltip (including stale / fallback notices when applicable)
+   */
+  buildTooltipMarkdown(quotaData, userStatus, options = {}) {
+    const md = new this.vscode.MarkdownString();
     md.isTrusted = true;
     md.supportThemeIcons = true;
 
-    md.appendMarkdown(`### ⚡ Antigravity Model Quota\n\n`);
+    md.appendMarkdown('### ⚡ Antigravity Model Quota\n\n');
 
-    if (userStatus?.email) {
-      md.appendMarkdown(`**Account:** \`${userStatus.email}\`\n\n`);
+    const email = userStatus?.email || userStatus?.userStatus?.email;
+    if (email) {
+      md.appendMarkdown(`**Account:** \`${email}\`\n\n`);
     }
 
-    for (const group of quotaData.groups) {
-      const groupEmoji = group.displayName.includes('Gemini') ? '⚡' : '🤖';
+    if (this.lastUpdatedAt) {
+      md.appendMarkdown(`**Updated:** ${this.lastUpdatedAt.toLocaleTimeString()}\n\n`);
+    }
+
+    if (options.staleError) {
+      md.appendMarkdown(`> ⚠️ **Temporary refresh issue** — showing last known quota.\n> *${options.staleError}*\n\n`);
+    } else if (quotaData?.source === 'userStatusFallback') {
+      const reason = quotaData.fallbackReason ? ` (${quotaData.fallbackReason})` : '';
+      md.appendMarkdown(`> ℹ️ *Showing local Language Server quota cache${reason}.*\n\n`);
+    }
+
+    for (const group of quotaData?.groups || []) {
+      const groupEmoji = /gemini/i.test(group.displayName || '') ? '⚡' : '🤖';
       md.appendMarkdown(`---\n\n#### ${groupEmoji} ${group.displayName}\n`);
       if (group.description) {
         md.appendMarkdown(`*${group.description}*\n\n`);
       }
 
-      md.appendMarkdown(`| Limit Window | Remaining (%) | Reset In |\n`);
-      md.appendMarkdown(`| :--- | :---: | :---: |\n`);
+      md.appendMarkdown('| Limit Window | Remaining (%) | Reset In |\n');
+      md.appendMarkdown('| :--- | :---: | :---: |\n');
 
       for (const bucket of group.buckets || []) {
-        const pct = Math.round((bucket.remainingFraction ?? 1) * 100);
+        const pct = clampPercentage(bucket.remainingFraction);
         const timeStr = this.formatTimeRemaining(bucket.resetTime);
         const pctIcon = pct > 50 ? '🟢' : pct > 20 ? '🟡' : '🔴';
 
         md.appendMarkdown(`| ${bucket.displayName} | ${pctIcon} **${pct}%** | ${timeStr || 'N/A'} |\n`);
       }
-      md.appendMarkdown(`\n`);
+      md.appendMarkdown('\n');
     }
 
-    md.appendMarkdown(`---\n*Click to refresh or view detailed quota usage.*`);
-    this.statusBarItem.tooltip = md;
-
-    this.statusBarItem.show();
+    md.appendMarkdown('---\n*Click to refresh or view detailed quota usage.*');
+    return md;
   }
 
-  showError(msg) {
-    this.statusBarItem.text = `$(error) Quota: Error`;
-    this.statusBarItem.tooltip = `Error fetching model quota: ${msg}`;
+  showError(msg, code = null) {
+    this.lastError = { message: msg, code, stale: false };
+
+    if (code === 'UPSTREAM_UNAVAILABLE') {
+      this.statusBarItem.text = '$(warning) Quota: Unavailable';
+    } else if (code === 'PROCESS_NOT_FOUND' || code === 'LOCAL_PORT_UNREACHABLE') {
+      this.statusBarItem.text = '$(error) Quota: Offline';
+    } else {
+      this.statusBarItem.text = '$(error) Quota: Error';
+    }
+
+    const md = new this.vscode.MarkdownString();
+    md.isTrusted = true;
+    md.supportThemeIcons = true;
+    md.appendMarkdown('### ⚠️ Antigravity Quota Unavailable\n\n');
+    md.appendMarkdown(`**Reason:** ${msg}\n\n`);
+
+    if (this.lastQuotaData && this.lastUpdatedAt) {
+      md.appendMarkdown(`*Last successful reading at ${this.lastUpdatedAt.toLocaleTimeString()} — click to retry.*\n`);
+    } else {
+      md.appendMarkdown('*Click to retry connection now.*\n');
+    }
+
+    this.statusBarItem.tooltip = md;
     this.statusBarItem.show();
   }
 
@@ -161,4 +261,8 @@ class QuotaStatusBar {
   }
 }
 
-module.exports = { QuotaStatusBar };
+module.exports = {
+  QuotaStatusBar,
+  clampPercentage,
+  selectMostRestrictiveBucket
+};

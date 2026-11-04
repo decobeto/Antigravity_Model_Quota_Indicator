@@ -2,7 +2,7 @@
   "name": "antigravity-quota-status",
   "displayName": "Antigravity Model Quota Indicator",
   "description": "Displays model quota usage, remaining percentage, and reset countdowns in the Antigravity IDE status bar for Windows, Linux, and macOS.",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "publisher": "decobeto",
   "license": "MIT",
   "icon": "icon.png",
@@ -70,7 +70,7 @@
   },
   "scripts": {
     "package": "vsce package",
-    "test": "node scratch/test_service.js"
+    "test": "node --test test/quotaService.test.js"
   },
   "devDependencies": {
     "@vscode/vsce": "^2.32.0"

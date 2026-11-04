@@ -1,60 +1,330 @@
 const { exec } = require('child_process');
 const http = require('http');
+const https = require('https');
 const util = require('util');
 
 const execAsync = util.promisify(exec);
+
+const EXEC_OPTIONS = {
+  windowsHide: true,
+  timeout: 6000,
+  maxBuffer: 4 * 1024 * 1024
+};
+
+const RPC_SUMMARY_PATH = '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary';
+const RPC_USER_STATUS_PATH = '/exa.language_server_pb.LanguageServerService/GetUserStatus';
+const DEFAULT_METADATA_BODY = {
+  metadata: {
+    ideName: 'antigravity',
+    extensionName: 'antigravity',
+    locale: 'en'
+  }
+};
+
+const DEFAULT_FALLBACK_PORTS = [53530, 53527, 53529, 53533, 53534, 53538, 53541, 53552];
 
 let vscode = null;
 try {
   vscode = require('vscode');
 } catch (e) {
-  // Running outside VS Code extension host (e.g. test scripts)
+  // Running outside VS Code extension host (e.g. unit tests)
+}
+
+/**
+ * Structured error with machine-readable code for clear UI diagnostics
+ */
+class QuotaError extends Error {
+  constructor(code, message, details = {}) {
+    super(message);
+    this.name = 'QuotaError';
+    this.code = code;
+    this.details = details;
+  }
+}
+
+/**
+ * Extract CSRF token supporting both `--csrf_token <val>` and `--csrf_token=<val>`
+ */
+function extractCsrfToken(commandLine) {
+  if (!commandLine || typeof commandLine !== 'string') return null;
+  const match = commandLine.match(/--csrf_token(?:=|\s+)["']?([a-z0-9_-]{8,})["']?/i);
+  return match ? match[1] : null;
+}
+
+/**
+ * Extract explicit listening ports passed via CLI flags (e.g. `--hub-port=52038`)
+ */
+function extractCliPorts(commandLine) {
+  if (!commandLine || typeof commandLine !== 'string') return [];
+  const ports = [];
+  const patterns = [
+    /--hub[_-]port(?:=|\s+)["']?(\d{2,5})["']?/gi,
+    /--extension[_-]server[_-]port(?:=|\s+)["']?(\d{2,5})["']?/gi,
+    /--port(?:=|\s+)["']?(\d{2,5})["']?/gi
+  ];
+
+  for (const regex of patterns) {
+    for (const match of commandLine.matchAll(regex)) {
+      const p = parseInt(match[1], 10);
+      if (p > 0 && p <= 65535 && !ports.includes(p)) {
+        ports.push(p);
+      }
+    }
+  }
+
+  return ports;
+}
+
+/**
+ * Normalize filesystem paths for cross-platform workspace comparison
+ */
+function normalizeFsPath(p) {
+  if (!p) return '';
+  return p
+    .replace(/^["']|["']$/g, '')
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+}
+
+/**
+ * Check if a candidate process commandLine corresponds to the active workspace path.
+ * Supports both legacy `--workspace_id file_...` and modern `agy --add-dir=...`.
+ */
+function matchesWorkspace(commandLine, workspacePath) {
+  if (!commandLine || !workspacePath) return false;
+  const normWorkspace = normalizeFsPath(workspacePath);
+  if (!normWorkspace) return false;
+
+  // 1. Check `--add-dir` (repeatable flag in `agy`)
+  const addDirMatches = commandLine.matchAll(/--add-dir(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s]+))/gi);
+  for (const m of addDirMatches) {
+    const rawDir = m[1] || m[2] || m[3] || '';
+    const normDir = normalizeFsPath(rawDir);
+    if (normDir && (normWorkspace === normDir || normWorkspace.startsWith(`${normDir}/`) || normDir.startsWith(`${normWorkspace}/`))) {
+      return true;
+    }
+  }
+
+  // 2. Check legacy `--workspace_id` (e.g. file_c_3A_Users_Pichau_Projects_cnc_machine)
+  const wsMatch = commandLine.match(/--workspace_id(?:=|\s+)([^\s"']+)/i);
+  if (wsMatch) {
+    const rawId = wsMatch[1].toLowerCase();
+    const withoutPrefix = rawId.replace(/^file_/, '');
+    let decodedId = withoutPrefix;
+    try {
+      const pctEncoded = withoutPrefix.replace(/_([0-9a-f]{2})(?=_|$)/gi, '%$1').replace(/_/g, '/');
+      decodedId = decodeURIComponent(pctEncoded);
+    } catch (e) {
+      decodedId = withoutPrefix.replace(/_/g, '/');
+    }
+    const normDecoded = normalizeFsPath(decodedId);
+    const alnumWorkspace = normWorkspace.replace(/[^a-z0-9]/g, '');
+    const alnumDecoded = normDecoded.replace(/[^a-z0-9]/g, '');
+    if (
+      (normDecoded && (normWorkspace.includes(normDecoded) || normDecoded.includes(normWorkspace))) ||
+      (alnumDecoded.length >= 6 && (alnumWorkspace.includes(alnumDecoded) || alnumDecoded.includes(alnumWorkspace)))
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Determine if a process entry belongs to Antigravity (`language_server*` or `agy`)
+ */
+function isAntigravityBackendProcess(name, commandLine) {
+  if (!extractCsrfToken(commandLine)) return false;
+  const hay = `${name || ''} ${commandLine || ''}`;
+  if (/language_server/i.test(hay)) return true;
+  if (/(?:^|[\\/\s"'])agy(?:\.exe)?(?=[\s"']|$)/i.test(hay)) return true;
+  return false;
+}
+
+/**
+ * Normalize primary RetrieveUserQuotaSummary response
+ */
+function normalizeQuotaSummary(rawData) {
+  if (!rawData || typeof rawData !== 'object') return null;
+  const payload = rawData.response || rawData;
+  if (!payload || !Array.isArray(payload.groups) || payload.groups.length === 0) {
+    return null;
+  }
+  return {
+    ...payload,
+    source: 'summary'
+  };
+}
+
+/**
+ * Normalize GetUserStatus response (unwrapping `userStatus` root when present)
+ */
+function normalizeUserStatus(rawData) {
+  if (!rawData || typeof rawData !== 'object') return null;
+  const inner = rawData.userStatus && typeof rawData.userStatus === 'object'
+    ? rawData.userStatus
+    : rawData;
+  return {
+    ...inner,
+    email: inner.email || rawData.email || null
+  };
+}
+
+/**
+ * Build compatible `{ groups }` quota structure from GetUserStatus `clientModelConfigs`
+ * Used automatically when RetrieveUserQuotaSummary fails (e.g. HTTP 503 / timeout) or returns empty.
+ */
+function buildQuotaFromUserStatus(rawData) {
+  const status = normalizeUserStatus(rawData);
+  const configs = status?.cascadeModelConfigData?.clientModelConfigs;
+  if (!Array.isArray(configs) || configs.length === 0) {
+    return null;
+  }
+
+  const groupMap = {
+    gemini: {
+      displayName: 'Gemini Models',
+      description: 'Cached local quota via Language Server (fallback)',
+      buckets: []
+    },
+    claudeGpt: {
+      displayName: 'Claude / GPT Models',
+      description: 'Cached local quota via Language Server (fallback)',
+      buckets: []
+    },
+    other: {
+      displayName: 'Other Models',
+      description: 'Cached local quota via Language Server (fallback)',
+      buckets: []
+    }
+  };
+
+  const seenLabels = new Set();
+
+  for (const cfg of configs) {
+    if (!cfg || typeof cfg !== 'object') continue;
+    const label = String(cfg.label || cfg.displayName || cfg.modelOrAlias?.model || cfg.modelOrAlias?.alias || '').trim();
+    if (!label) continue;
+
+    // Only include models that carry quota tracking metadata (or known primary families)
+    if (!cfg.quotaInfo && !/gemini|claude|gpt|sonnet|opus|haiku|o1|o3|o4/i.test(label)) {
+      continue;
+    }
+
+    const dedupeKey = label.toLowerCase();
+    if (seenLabels.has(dedupeKey)) continue;
+    seenLabels.add(dedupeKey);
+
+    const rawFraction = cfg.quotaInfo?.remainingFraction;
+    const remainingFraction = typeof rawFraction === 'number' && !Number.isNaN(rawFraction)
+      ? Math.max(0, Math.min(1, rawFraction))
+      : 1;
+
+    const bucket = {
+      displayName: label,
+      window: '5h',
+      remainingFraction,
+      resetTime: cfg.quotaInfo?.resetTime || null
+    };
+
+    if (/gemini/i.test(label)) {
+      groupMap.gemini.buckets.push(bucket);
+    } else if (/claude|sonnet|opus|haiku|gpt|o1|o3|o4/i.test(label)) {
+      groupMap.claudeGpt.buckets.push(bucket);
+    } else {
+      groupMap.other.buckets.push(bucket);
+    }
+  }
+
+  const groups = [groupMap.gemini, groupMap.claudeGpt, groupMap.other].filter(g => g.buckets.length > 0);
+  if (groups.length === 0) {
+    return null;
+  }
+
+  return {
+    groups,
+    source: 'userStatusFallback'
+  };
 }
 
 class QuotaService {
-  constructor() {
+  constructor(options = {}) {
     this.cachedPort = null;
     this.cachedToken = null;
     this.cachedPid = null;
+    this.cachedProtocol = 'http';
+    this.inFlightPromise = null;
+
+    this.summaryTimeoutMs = options.summaryTimeoutMs || 8000;
+    this.statusTimeoutMs = options.statusTimeoutMs || 4000;
+    this.probeTimeoutMs = options.probeTimeoutMs || 2500;
+    this.execFn = options.execFn || ((cmd) => execAsync(cmd, EXEC_OPTIONS));
+  }
+
+  invalidateCache() {
+    this.cachedPort = null;
+    this.cachedToken = null;
+    this.cachedPid = null;
+    this.cachedProtocol = 'http';
+  }
+
+  isPidAlive(pid) {
+    if (!pid || typeof pid !== 'number') return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      // EPERM means the process exists even if owned by another context
+      return err && err.code === 'EPERM';
+    }
   }
 
   /**
-   * Query candidate language_server processes efficiently on Windows, Linux, and macOS
+   * Query candidate `language_server*` and `agy` processes on Windows, Linux, and macOS
    */
   async getCandidateProcesses() {
     const candidates = [];
 
     if (process.platform === 'win32') {
       try {
-        const { stdout } = await execAsync(
-          'powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process -Filter \\"Name LIKE \'%language_server%\'\\" | Select-Object ProcessId, ParentProcessId, CommandLine | ConvertTo-Json -Compress"'
+        const { stdout } = await this.execFn(
+          'powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process -Filter \\"Name LIKE \'%language_server%\' OR Name = \'agy.exe\'\\" | Select-Object ProcessId, ParentProcessId, Name, CommandLine | ConvertTo-Json -Compress"'
         );
         if (stdout?.trim()) {
           const parsed = JSON.parse(stdout.trim());
           const list = Array.isArray(parsed) ? parsed : [parsed];
           for (const item of list) {
-            if (item?.CommandLine && /--csrf_token\s+[a-f0-9-]+/i.test(item.CommandLine)) {
+            if (item && isAntigravityBackendProcess(item.Name, item.CommandLine)) {
               candidates.push({
                 pid: Number(item.ProcessId),
                 ppid: Number(item.ParentProcessId) || null,
+                name: item.Name || '',
                 commandLine: item.CommandLine
               });
             }
           }
         }
       } catch (e) {
-        // Fallback to wmic if PowerShell is restricted
+        // Fallback to wmic (record-block parsed to avoid index misalignment)
         try {
-          const { stdout } = await execAsync('wmic process where "name like \'%language_server%\'" get processid,parentprocessid,commandline /format:list');
-          const pids = [...stdout.matchAll(/ProcessId=(\d+)/gi)];
-          const ppids = [...stdout.matchAll(/ParentProcessId=(\d+)/gi)];
-          const cmdLines = [...stdout.matchAll(/CommandLine=(.+)/gi)];
-          for (let i = 0; i < pids.length; i++) {
-            const cmd = cmdLines[i]?.[1]?.trim() || '';
-            if (/--csrf_token\s+[a-f0-9-]+/i.test(cmd)) {
+          const { stdout } = await this.execFn(
+            'wmic process where "name like \'%language_server%\' or name=\'agy.exe\'" get name,processid,parentprocessid,commandline /format:list'
+          );
+          const blocks = String(stdout || '').split(/\r?\n\s*\r?\n/);
+          for (const block of blocks) {
+            const cmdMatch = block.match(/^CommandLine=(.+)$/im);
+            const pidMatch = block.match(/^ProcessId=(\d+)\s*$/im);
+            const ppidMatch = block.match(/^ParentProcessId=(\d+)\s*$/im);
+            const nameMatch = block.match(/^Name=(.+)$/im);
+            const cmd = cmdMatch?.[1]?.trim() || '';
+            const name = nameMatch?.[1]?.trim() || '';
+            if (pidMatch && isAntigravityBackendProcess(name, cmd)) {
               candidates.push({
-                pid: parseInt(pids[i][1], 10),
-                ppid: ppids[i] ? parseInt(ppids[i][1], 10) : null,
+                pid: parseInt(pidMatch[1], 10),
+                ppid: ppidMatch ? parseInt(ppidMatch[1], 10) : null,
+                name,
                 commandLine: cmd
               });
             }
@@ -64,32 +334,33 @@ class QuotaService {
         }
       }
     } else {
-      // Linux / macOS: query only processes containing language_server
+      // Linux / macOS: parse `ps` directly in Node.js without fragile grep exit codes
       try {
-        const { stdout } = await execAsync('ps -eo pid,ppid,command | grep language_server | grep -v grep');
-        const lines = stdout.split('\n');
+        const { stdout } = await this.execFn('ps -eo pid=,ppid=,args=');
+        const lines = String(stdout || '').split('\n');
         for (const line of lines) {
           const match = line.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
-          if (match && /--csrf_token\s+[a-f0-9-]+/i.test(match[3])) {
+          if (match && isAntigravityBackendProcess('', match[3])) {
             candidates.push({
               pid: Number(match[1]),
               ppid: Number(match[2]),
+              name: '',
               commandLine: match[3]
             });
           }
         }
       } catch (e) {
-        // Fallback for ps aux if ps -eo has format differences
         try {
-          const { stdout } = await execAsync('ps aux | grep language_server | grep -v grep');
-          const lines = stdout.split('\n');
+          const { stdout } = await this.execFn('ps aux');
+          const lines = String(stdout || '').split('\n').slice(1);
           for (const line of lines) {
             const parts = line.trim().split(/\s+/);
             const cmd = parts.slice(10).join(' ');
-            if (parts.length > 1 && /--csrf_token\s+[a-f0-9-]+/i.test(cmd)) {
+            if (parts.length > 10 && !Number.isNaN(Number(parts[1])) && isAntigravityBackendProcess('', cmd)) {
               candidates.push({
                 pid: parseInt(parts[1], 10),
                 ppid: null,
+                name: '',
                 commandLine: cmd
               });
             }
@@ -104,137 +375,227 @@ class QuotaService {
   }
 
   /**
-   * Find language_server process with intelligent disambiguation for multi-window environments
+   * Rank candidate processes so the current IDE window's backend comes first,
+   * while keeping secondary candidates as fallbacks if the first is unresponsive.
    */
-  async discoverProcessInfo() {
-    const candidates = await this.getCandidateProcesses();
+  rankCandidates(candidates, workspacePath = null) {
+    const resolvedWorkspace = workspacePath ?? (
+      vscode?.workspace?.workspaceFolders?.length
+        ? vscode.workspace.workspaceFolders[0].uri.fsPath
+        : null
+    );
 
-    if (candidates.length === 0) {
-      throw new Error('Antigravity Language Server process not found.');
-    }
+    const ranked = [];
+    for (const c of candidates) {
+      const csrfToken = extractCsrfToken(c.commandLine);
+      if (!csrfToken || !c.pid) continue;
 
-    // Default to first candidate
-    let chosen = candidates[0];
-
-    // If multiple candidates exist, attempt to match the current workspace
-    if (candidates.length > 1 && vscode?.workspace?.workspaceFolders?.length) {
-      const currentWorkspacePath = vscode.workspace.workspaceFolders[0].uri.fsPath.toLowerCase();
-
-      const workspaceMatch = candidates.find(c => {
-        const match = c.commandLine.match(/--workspace_id\s+([^\s]+)/i);
-        if (!match) return false;
-        // The workspace_id parameter typically encodes the path, e.g. file_c_3A_Users_...
-        const rawId = match[1].toLowerCase();
-        const cleanPath = decodeURIComponent(rawId.replace(/^file_/, '').replace(/_/g, '/'));
-        return currentWorkspacePath.includes(cleanPath) || cleanPath.includes(currentWorkspacePath) || rawId.includes(encodeURIComponent(currentWorkspacePath).toLowerCase());
-      });
-
-      if (workspaceMatch) {
-        chosen = workspaceMatch;
+      let score = 0;
+      if (resolvedWorkspace && matchesWorkspace(c.commandLine, resolvedWorkspace)) {
+        score += 100;
       }
+      if (c.ppid && (c.ppid === process.pid || c.ppid === process.ppid)) {
+        score += 50;
+      }
+      if (extractCliPorts(c.commandLine).length > 0) {
+        score += 10;
+      }
+
+      ranked.push({
+        pid: c.pid,
+        ppid: c.ppid,
+        commandLine: c.commandLine,
+        csrfToken,
+        score
+      });
     }
 
-    const tokenMatch = chosen.commandLine.match(/--csrf_token\s+([a-f0-9-]+)/i);
-    if (!tokenMatch) {
-      throw new Error('CSRF token not found in Language Server process arguments.');
+    ranked.sort((a, b) => b.score - a.score);
+    return ranked;
+  }
+
+  /**
+   * Discover ranked candidate process info (retains discoverProcessInfo() for backward compatibility)
+   */
+  async discoverProcessCandidates() {
+    const rawCandidates = await this.getCandidateProcesses();
+    const ranked = this.rankCandidates(rawCandidates);
+
+    if (ranked.length === 0) {
+      throw new QuotaError(
+        'PROCESS_NOT_FOUND',
+        'Antigravity backend process (agy / language_server) not found.'
+      );
     }
 
+    return ranked;
+  }
+
+  async discoverProcessInfo() {
+    const ranked = await this.discoverProcessCandidates();
     return {
-      csrfToken: tokenMatch[1],
-      pid: chosen.pid
+      csrfToken: ranked[0].csrfToken,
+      pid: ranked[0].pid,
+      commandLine: ranked[0].commandLine
     };
   }
 
   /**
-   * Get all TCP listening ports for a specific PID cross-platform
+   * Get TCP listening ports for a specific PID (including explicit CLI flags and direct child PIDs)
    */
-  async getListeningPorts(pid) {
-    const ports = [];
+  async getListeningPorts(pid, commandLine = '') {
+    const ports = extractCliPorts(commandLine);
 
     if (process.platform === 'win32' && pid) {
       try {
-        const { stdout } = await execAsync(
-          `powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-NetTCPConnection -OwningProcess ${pid} -State Listen -ErrorAction SilentlyContinue | Select-Object LocalPort | ConvertTo-Json"`
+        const psScript = [
+          `$c = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = ${pid}" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessId)`,
+          `$pids = @(${pid}) + $c`,
+          'Get-NetTCPConnection -OwningProcess $pids -State Listen -ErrorAction SilentlyContinue | Select-Object LocalPort | ConvertTo-Json -Compress'
+        ].join('; ');
+        const { stdout } = await this.execFn(
+          `powershell -NoProfile -ExecutionPolicy Bypass -Command "${psScript}"`
         );
         if (stdout && stdout.trim()) {
           const parsed = JSON.parse(stdout.trim());
           const items = Array.isArray(parsed) ? parsed : [parsed];
           for (const item of items) {
-            if (item && item.LocalPort && !ports.includes(item.LocalPort)) {
-              ports.push(item.LocalPort);
+            const p = Number(item?.LocalPort);
+            if (p > 0 && !ports.includes(p)) {
+              ports.push(p);
             }
           }
         }
       } catch (err) {
-        // fallback
+        // Ignore and fall back if needed
       }
     } else if ((process.platform === 'linux' || process.platform === 'darwin') && pid) {
+      let pidList = [pid];
       try {
-        const { stdout } = await execAsync(`lsof -a -iTCP -sTCP:LISTEN -p ${pid} -n -P`);
-        const matches = stdout.matchAll(/:(\d+)\s+\(LISTEN\)/g);
-        for (const m of matches) {
+        const { stdout: childOut } = await this.execFn(`pgrep -P ${pid}`);
+        for (const line of String(childOut || '').split('\n')) {
+          const cp = parseInt(line.trim(), 10);
+          if (cp > 0 && !pidList.includes(cp)) pidList.push(cp);
+        }
+      } catch (e) {
+        // No child processes
+      }
+
+      try {
+        const { stdout } = await this.execFn(`lsof -a -iTCP -sTCP:LISTEN -p ${pidList.join(',')} -n -P`);
+        for (const m of String(stdout || '').matchAll(/:(\d+)\s+\(LISTEN\)/g)) {
           const p = parseInt(m[1], 10);
-          if (p && !ports.includes(p)) ports.push(p);
+          if (p > 0 && !ports.includes(p)) ports.push(p);
         }
       } catch (e) {
         try {
-          const { stdout } = await execAsync('netstat -anv | grep LISTEN');
-          const matches = stdout.matchAll(/\.([0-9]+)\s+.*LISTEN/g);
-          for (const m of matches) {
-            const p = parseInt(m[1], 10);
-            if (p > 1024 && !ports.includes(p)) ports.push(p);
+          const { stdout } = await this.execFn('ss -tlnp');
+          for (const line of String(stdout || '').split('\n')) {
+            if (pidList.some(id => line.includes(`pid=${id},`))) {
+              const m = line.match(/:(\d+)\s+/);
+              const p = m ? parseInt(m[1], 10) : 0;
+              if (p > 0 && !ports.includes(p)) ports.push(p);
+            }
           }
-        } catch (e2) {}
+        } catch (e2) {
+          // Ignore fallback failure
+        }
       }
     }
 
-    // Default candidate ports if specific process port search returned empty
-    const defaultCandidates = [53530, 53527, 53529, 53533, 53534, 53538, 53541, 53552];
-    for (const p of defaultCandidates) {
-      if (!ports.includes(p)) ports.push(p);
+    // Only append legacy static ports when neither CLI flags nor OS socket tables yielded ports
+    if (ports.length === 0) {
+      for (const p of DEFAULT_FALLBACK_PORTS) {
+        if (!ports.includes(p)) ports.push(p);
+      }
     }
 
     return ports;
   }
 
   /**
-   * Make HTTP Connect RPC request
+   * Make Connect RPC request over HTTP or HTTPS (localhost loopback only)
    */
-  makeRpcRequest(port, token, path, bodyObj = {}) {
+  makeRpcRequest(port, token, rpcPath, bodyObj = {}, options = {}) {
+    const protocol = options.protocol || 'http';
+    const timeout = options.timeout || this.summaryTimeoutMs;
+    const transport = protocol === 'https' ? https : http;
+
     return new Promise((resolve) => {
       const postData = JSON.stringify(bodyObj);
-      const req = http.request({
+      const reqOptions = {
         hostname: '127.0.0.1',
-        port: port,
-        path: path,
+        port,
+        path: rpcPath,
         method: 'POST',
-        timeout: 3000,
+        timeout,
         headers: {
           'Content-Type': 'application/json',
           'x-codeium-csrf-token': token,
           'connect-protocol-version': '1',
           'Content-Length': Buffer.byteLength(postData)
         }
-      }, (res) => {
+      };
+
+      if (protocol === 'https') {
+        // Loopback Language Server uses an ephemeral self-signed certificate on 127.0.0.1
+        reqOptions.rejectUnauthorized = false;
+      }
+
+      const req = transport.request(reqOptions, (res) => {
         let data = '';
-        res.on('data', chunk => data += chunk);
+        res.on('data', chunk => { data += chunk; });
         res.on('end', () => {
-          if (res.statusCode === 200) {
+          const status = res.statusCode || 0;
+          if (status === 200) {
             try {
-              resolve({ success: true, data: JSON.parse(data) });
+              resolve({ success: true, status, data: JSON.parse(data), protocol });
             } catch (e) {
-              resolve({ success: false, status: res.statusCode, raw: data });
+              resolve({
+                success: false,
+                status,
+                raw: data,
+                protocol,
+                error: 'Invalid JSON response'
+              });
             }
-          } else {
-            resolve({ success: false, status: res.statusCode, raw: data });
+            return;
           }
+
+          const isAuthError = status === 401 || status === 403 || /unauthenticated|csrf/i.test(data);
+          const isServerError = status >= 500;
+          resolve({
+            success: false,
+            status,
+            raw: data,
+            protocol,
+            isAuthError,
+            isServerError,
+            error: `HTTP ${status}`
+          });
         });
       });
 
-      req.on('error', (err) => resolve({ success: false, error: err.message }));
+      req.on('error', (err) => {
+        resolve({
+          success: false,
+          protocol,
+          error: err.message,
+          errorCode: err.code || null,
+          isNetworkError: true
+        });
+      });
+
       req.on('timeout', () => {
         req.destroy();
-        resolve({ success: false, error: 'timeout' });
+        resolve({
+          success: false,
+          protocol,
+          error: 'timeout',
+          errorCode: 'ETIMEDOUT',
+          isTimeout: true,
+          isServerError: true
+        });
       });
 
       req.write(postData);
@@ -243,72 +604,242 @@ class QuotaService {
   }
 
   /**
-   * Discover active connection params (port & token)
+   * Probe a single port across HTTP then HTTPS using fast local GetUserStatus (fallback to Summary if 404)
    */
-  async connect() {
-    // Test cached port first if available
-    if (this.cachedPort && this.cachedToken) {
-      const testRes = await this.makeRpcRequest(
-        this.cachedPort,
-        this.cachedToken,
-        '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary'
-      );
-      if (testRes.success) {
-        return { port: this.cachedPort, token: this.cachedToken };
-      }
-    }
+  async probePort(port, token) {
+    let sawAuthError = false;
+    let sawServerError = false;
 
-    const processInfo = await this.discoverProcessInfo();
-    const ports = await this.getListeningPorts(processInfo.pid);
-
-    for (const port of ports) {
-      const res = await this.makeRpcRequest(
-        port,
-        processInfo.csrfToken,
-        '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary'
-      );
-      if (res.success) {
-        this.cachedPort = port;
-        this.cachedToken = processInfo.csrfToken;
-        this.cachedPid = processInfo.pid;
-        return { port, token: processInfo.csrfToken };
-      }
-    }
-
-    throw new Error('Could not connect to active Language Server RPC port.');
-  }
-
-  /**
-   * Fetch current model quota summary
-   */
-  async fetchQuotaSummary() {
-    const { port, token } = await this.connect();
-    const res = await this.makeRpcRequest(
-      port,
-      token,
-      '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary'
-    );
-
-    if (!res.success) {
-      throw new Error(`Failed to retrieve quota summary: HTTP ${res.status}`);
-    }
-
-    return res.data?.response || res.data;
-  }
-
-  /**
-   * Fetch user status (email, user tier)
-   */
-  async fetchUserStatus() {
-    try {
-      const { port, token } = await this.connect();
-      const res = await this.makeRpcRequest(
+    for (const protocol of ['http', 'https']) {
+      const statusRes = await this.makeRpcRequest(
         port,
         token,
-        '/exa.language_server_pb.LanguageServerService/GetUserStatus'
+        RPC_USER_STATUS_PATH,
+        DEFAULT_METADATA_BODY,
+        { protocol, timeout: this.probeTimeoutMs }
       );
-      if (res.success) {
-        return res.data;
+
+      if (statusRes.success) {
+        return { connected: true, protocol, userStatusRes: statusRes };
+      }
+
+      if (statusRes.isAuthError) {
+        sawAuthError = true;
+      }
+
+      // If endpoint returned 404/405/501 on GetUserStatus, verify with RetrieveUserQuotaSummary
+      if (statusRes.status === 404 || statusRes.status === 405 || statusRes.status === 501) {
+        const sumRes = await this.makeRpcRequest(
+          port,
+          token,
+          RPC_SUMMARY_PATH,
+          {},
+          { protocol, timeout: this.probeTimeoutMs }
+        );
+        if (sumRes.success) {
+          return { connected: true, protocol, summaryRes: sumRes };
+        }
+        if (sumRes.isAuthError) sawAuthError = true;
+        if (sumRes.isServerError) sawServerError = true;
+      } else if (statusRes.isServerError && !statusRes.isTimeout) {
+        sawServerError = true;
+      }
+
+      // Only try HTTPS if HTTP failed due to socket reset/parse mismatch or HTTP->HTTPS 400
+      const shouldTryHttps =
+        protocol === 'http' &&
+        (statusRes.isNetworkError || statusRes.status === 400 || statusRes.isTimeout);
+      if (!shouldTryHttps) {
+        break;
+      }
+    }
+
+    return { connected: false, sawAuthError, sawServerError };
+  }
+
+  /**
+   * Ensure we have a valid local RPC connection AND fetch GetUserStatus in a single step
+   */
+  async ensureConnectionAndStatus() {
+    // 1. Reuse cached connection if available
+    if (this.cachedPort && this.cachedToken) {
+      const cachedStatus = await this.makeRpcRequest(
+        this.cachedPort,
+        this.cachedToken,
+        RPC_USER_STATUS_PATH,
+        DEFAULT_METADATA_BODY,
+        { protocol: this.cachedProtocol, timeout: this.statusTimeoutMs }
+      );
+
+      if (cachedStatus.success) {
+        return {
+          port: this.cachedPort,
+          token: this.cachedToken,
+          protocol: this.cachedProtocol,
+          userStatusRes: cachedStatus
+        };
+      }
+
+      // Keep cached port if PID is still alive and failure was upstream/timeout rather than local socket/auth
+      const localDead =
+        cachedStatus.isNetworkError ||
+        cachedStatus.isAuthError ||
+        (this.cachedPid && !this.isPidAlive(this.cachedPid));
+
+      if (!localDead) {
+        return {
+          port: this.cachedPort,
+          token: this.cachedToken,
+          protocol: this.cachedProtocol,
+          userStatusRes: cachedStatus
+        };
+      }
+
+      this.invalidateCache();
+    }
+
+    // 2. Full process + port discovery across ranked candidates
+    const candidates = await this.discoverProcessCandidates();
+    let sawAuthError = false;
+    let sawServerError = false;
+
+    for (const candidate of candidates) {
+      const ports = await this.getListeningPorts(candidate.pid, candidate.commandLine);
+      for (const port of ports) {
+        const probe = await this.probePort(port, candidate.csrfToken);
+        if (probe.connected) {
+          this.cachedPort = port;
+          this.cachedToken = candidate.csrfToken;
+          this.cachedPid = candidate.pid;
+          this.cachedProtocol = probe.protocol;
+          return {
+            port,
+            token: candidate.csrfToken,
+            protocol: probe.protocol,
+            userStatusRes: probe.userStatusRes || null,
+            summaryRes: probe.summaryRes || null
+          };
+        }
+        if (probe.sawAuthError) sawAuthError = true;
+        if (probe.sawServerError) sawServerError = true;
+      }
+    }
+
+    if (sawAuthError) {
+      throw new QuotaError(
+        'AUTH_FAILED',
+        'CSRF authentication rejected by local Antigravity server.'
+      );
+    }
+
+    if (sawServerError) {
+      throw new QuotaError(
+        'UPSTREAM_UNAVAILABLE',
+        'Antigravity quota backend is temporarily unavailable (5xx / timeout).'
+      );
+    }
+
+    throw new QuotaError(
+      'LOCAL_PORT_UNREACHABLE',
+      'Could not connect to active Antigravity RPC port.'
+    );
+  }
+
+  /**
+   * Backward-compatible connect() method
+   */
+  async connect() {
+    const conn = await this.ensureConnectionAndStatus();
+    return { port: conn.port, token: conn.token, protocol: conn.protocol };
+  }
+
+  /**
+   * Fetch complete quota snapshot (Quota Summary + UserStatus + automatic fallback)
+   * Deduplicates concurrent in-flight requests.
+   */
+  async fetchQuotaSnapshot() {
+    if (this.inFlightPromise) {
+      return this.inFlightPromise;
+    }
+
+    this.inFlightPromise = this._doFetchQuotaSnapshot().finally(() => {
+      this.inFlightPromise = null;
+    });
+
+    return this.inFlightPromise;
+  }
+
+  async _doFetchQuotaSnapshot() {
+    const conn = await this.ensureConnectionAndStatus();
+    const userStatus = conn.userStatusRes?.success
+      ? normalizeUserStatus(conn.userStatusRes.data)
+      : null;
+
+    // Fetch primary cloud-backed quota summary (1x per cycle, 8s timeout)
+    const summaryRes = conn.summaryRes || await this.makeRpcRequest(
+      conn.port,
+      conn.token,
+      RPC_SUMMARY_PATH,
+      {},
+      { protocol: conn.protocol, timeout: this.summaryTimeoutMs }
+    );
+
+    // If local socket died right between GetUserStatus and RetrieveUserQuotaSummary, invalidate for next poll
+    if (summaryRes.isNetworkError || summaryRes.isAuthError) {
+      this.invalidateCache();
+    }
+
+    const primaryQuota = summaryRes.success ? normalizeQuotaSummary(summaryRes.data) : null;
+    if (primaryQuota) {
+      return {
+        quotaData: primaryQuota,
+        userStatus
+      };
+    }
+
+    // Fallback: extract cached model quotas from GetUserStatus when cloud summary fails or is empty
+    const fallbackQuota = conn.userStatusRes?.success
+      ? buildQuotaFromUserStatus(conn.userStatusRes.data)
+      : null;
+
+    if (fallbackQuota) {
+      return {
+        quotaData: {
+          ...fallbackQuota,
+          fallbackReason: summaryRes.success
+            ? 'Empty primary quota summary'
+            : (summaryRes.error || `HTTP ${summaryRes.status}`)
+        },
+        userStatus
+      };
+    }
+
+    if (!summaryRes.success) {
+      throw new QuotaError(
+        summaryRes.isServerError ? 'UPSTREAM_UNAVAILABLE' : 'RPC_FAILED',
+        `Quota service temporarily unavailable (${summaryRes.error || `HTTP ${summaryRes.status}`}).`
+      );
+    }
+
+    throw new QuotaError(
+      'EMPTY_QUOTA_DATA',
+      'Connected to Antigravity server, but no model quota data is available yet.'
+    );
+  }
+
+  /**
+   * Backward-compatible methods
+   */
+  async fetchQuotaSummary() {
+    const { quotaData } = await this.fetchQuotaSnapshot();
+    return quotaData;
+  }
+
+  async fetchUserStatus() {
+    try {
+      const conn = await this.ensureConnectionAndStatus();
+      if (conn.userStatusRes?.success) {
+        return normalizeUserStatus(conn.userStatusRes.data);
       }
     } catch (err) {
       console.error('[QuotaService] Error fetching user status:', err);
@@ -317,4 +848,14 @@ class QuotaService {
   }
 }
 
-module.exports = { QuotaService };
+module.exports = {
+  QuotaService,
+  QuotaError,
+  extractCsrfToken,
+  extractCliPorts,
+  matchesWorkspace,
+  isAntigravityBackendProcess,
+  normalizeQuotaSummary,
+  normalizeUserStatus,
+  buildQuotaFromUserStatus
+};

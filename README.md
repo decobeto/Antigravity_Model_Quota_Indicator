@@ -8,7 +8,8 @@ A cross-platform VS Code / Antigravity IDE extension created by **decobeto** tha
 
 - **Real-time Quota Percentage**: Displays remaining quota percentages for 5-hour and weekly limits across all model groups (Gemini, Claude, GPT).
 - **Reset Countdown**: Shows exact time remaining until quota refresh (e.g. `4h 26m` or `2d 13h`).
-- **Zero Configuration (Auto-Discovery)**: Automatically discovers the running `language_server` background process, its active Connect RPC port, and CSRF authentication token on Windows, Linux, and macOS.
+- **Zero Configuration (Auto-Discovery)**: Automatically discovers the running `agy` or `language_server` background process, its active Connect RPC port (HTTP/HTTPS), and CSRF authentication token on Windows, Linux, and macOS.
+- **Automatic Offline/Outage Resilience**: Falls back to the local `GetUserStatus` quota cache when cloud summary endpoints experience latency or `503` errors, and preserves the last valid reading across transient network hiccups.
 - **Rich Markdown Tooltip**: Hovering over the status bar item displays a detailed Markdown breakdown table with account email, limit windows, percentages, and reset times.
 - **Interactive QuickPick Menu**: Clicking the status bar item opens a quick action menu with detailed quota limits and a manual refresh option.
 - **Cross-Platform Support**: Works seamlessly out of the box on **Windows**, **Linux**, and **macOS**.
@@ -57,13 +58,14 @@ Then reload your IDE window (`Ctrl+Shift+P` -> `Developer: Reload Window`).
 1. Open Antigravity IDE.
 2. Open the Extensions sidebar (`Ctrl+Shift+X`).
 3. Click the `...` menu in the top right of the Extensions view.
-4. Click **Install from VSIX...** and select `antigravity-quota-status-1.0.1.vsix`.
+4. Click **Install from VSIX...** and select `antigravity-quota-status-1.2.0.vsix`.
 
 ---
 
 ## ⚡ How It Works Under the Hood
 
-The extension connects to the internal Antigravity Language Server RPC endpoint:
-- **Endpoint**: `/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`
-- **Protocol**: Connect RPC / HTTP JSON POST
-- **Authentication**: `x-codeium-csrf-token` header parsed dynamically from the active `language_server` process arguments.
+The extension connects to the internal Antigravity Connect RPC endpoints (`agy` and `language_server`):
+- **Primary Endpoint**: `/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`
+- **Local Fallback & Account Endpoint**: `/exa.language_server_pb.LanguageServerService/GetUserStatus`
+- **Protocol**: Connect RPC over HTTP / HTTPS JSON POST
+- **Authentication**: `x-codeium-csrf-token` header parsed dynamically from the active `agy` or `language_server` process arguments.

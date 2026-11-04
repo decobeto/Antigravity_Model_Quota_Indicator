@@ -1,10 +1,17 @@
 const vscode = require('vscode');
 const { QuotaService } = require('./src/quotaService');
-const { QuotaStatusBar } = require('./src/statusBar');
+const { QuotaStatusBar, clampPercentage } = require('./src/statusBar');
+
+const MAX_STALE_FAILURES = 3;
+const COLD_START_RETRY_DELAYS_MS = [3000, 7000, 15000];
 
 let quotaService = null;
 let statusBar = null;
 let pollTimer = null;
+let coldStartTimer = null;
+let hasLoadedOnce = false;
+let consecutiveFailures = 0;
+let coldStartAttempt = 0;
 
 /**
  * Extension activation entry point
@@ -14,9 +21,13 @@ async function activate(context) {
 
   quotaService = new QuotaService();
   statusBar = new QuotaStatusBar();
+  hasLoadedOnce = false;
+  consecutiveFailures = 0;
+  coldStartAttempt = 0;
 
   // Register commands
   const refreshCmd = vscode.commands.registerCommand('antigravityQuota.refresh', async () => {
+    clearColdStartTimer();
     await fetchAndUpdateQuota(true);
   });
 
@@ -38,18 +49,30 @@ async function activate(context) {
     })
   );
 
-  // Initial fetch and setup polling timer
-  await fetchAndUpdateQuota(false);
+  // Show smooth startup state and run initial fetch + background polling
+  statusBar.showConnecting();
   setupPollingTimer();
+  await fetchAndUpdateQuota(false);
+}
+
+function clearColdStartTimer() {
+  if (coldStartTimer) {
+    clearTimeout(coldStartTimer);
+    coldStartTimer = null;
+  }
 }
 
 /**
- * Fetch quota data and update status bar
+ * Fetch quota data and update status bar with cold-start retry & stale-while-error protection
  */
 async function fetchAndUpdateQuota(showNotification = false) {
   try {
-    const quotaData = await quotaService.fetchQuotaSummary();
-    const userStatus = await quotaService.fetchUserStatus();
+    const { quotaData, userStatus } = await quotaService.fetchQuotaSnapshot();
+
+    hasLoadedOnce = true;
+    consecutiveFailures = 0;
+    coldStartAttempt = 0;
+    clearColdStartTimer();
 
     statusBar.update(quotaData, userStatus);
 
@@ -57,11 +80,37 @@ async function fetchAndUpdateQuota(showNotification = false) {
       vscode.window.showInformationMessage('Antigravity model quotas refreshed successfully!');
     }
   } catch (err) {
+    const message = err?.message || 'Language Server connection failed';
+    const code = err?.code || null;
+    consecutiveFailures += 1;
+
+    // 1. Cold start: give `agy` / `language_server` time to finish booting before showing an error
+    if (!hasLoadedOnce && !showNotification && coldStartAttempt < COLD_START_RETRY_DELAYS_MS.length) {
+      const delayMs = COLD_START_RETRY_DELAYS_MS[coldStartAttempt];
+      coldStartAttempt += 1;
+      console.warn(
+        `[Antigravity Quota Extension] Backend not ready yet (attempt ${coldStartAttempt}/${COLD_START_RETRY_DELAYS_MS.length}): ${message}. Retrying in ${delayMs}ms...`
+      );
+      statusBar.showConnecting();
+      clearColdStartTimer();
+      coldStartTimer = setTimeout(() => {
+        coldStartTimer = null;
+        fetchAndUpdateQuota(false);
+      }, delayMs);
+      return;
+    }
+
     console.error('[Antigravity Quota Extension] Error fetching quota:', err);
-    statusBar.showError(err.message || 'Language Server connection failed');
+
+    // 2. Stale-while-error: preserve last valid quota across transient hiccups (< 3 consecutive failures)
+    if (hasLoadedOnce && statusBar.lastQuotaData && consecutiveFailures < MAX_STALE_FAILURES) {
+      statusBar.markStale(message);
+    } else {
+      statusBar.showError(message, code);
+    }
 
     if (showNotification) {
-      vscode.window.showErrorMessage(`Error fetching Antigravity quota: ${err.message}`);
+      vscode.window.showErrorMessage(`Error fetching Antigravity quota: ${message}`);
     }
   }
 }
@@ -86,20 +135,36 @@ function setupPollingTimer() {
 }
 
 /**
- * Show QuickPick dialog with detailed quota breakdown
+ * Show QuickPick dialog with detailed quota breakdown and connection status
  */
 async function showQuotaQuickPick() {
   if (!statusBar.lastQuotaData) {
     vscode.window.showWarningMessage('Fetching quota information...');
     await fetchAndUpdateQuota(true);
-    return;
+    if (!statusBar.lastQuotaData) {
+      return;
+    }
   }
 
   const quotaData = statusBar.lastQuotaData;
   const items = [];
 
+  if (statusBar.lastError) {
+    items.push({
+      label: '$(warning) Connection Warning',
+      description: statusBar.lastError.stale ? 'Showing cached data' : 'Offline',
+      detail: statusBar.lastError.message
+    });
+  } else if (quotaData.source === 'userStatusFallback') {
+    items.push({
+      label: '$(info) Local Cache Mode',
+      description: 'Fallback active',
+      detail: `Primary summary unavailable${quotaData.fallbackReason ? `: ${quotaData.fallbackReason}` : ''}`
+    });
+  }
+
   for (const group of quotaData.groups || []) {
-    const emoji = group.displayName.includes('Gemini') ? '⚡' : '🤖';
+    const emoji = /gemini/i.test(group.displayName || '') ? '⚡' : '🤖';
 
     // Separator item without raw codicon strings
     items.push({
@@ -108,7 +173,7 @@ async function showQuotaQuickPick() {
     });
 
     for (const bucket of group.buckets || []) {
-      const pct = Math.round((bucket.remainingFraction ?? 1) * 100);
+      const pct = clampPercentage(bucket.remainingFraction);
       const timeStr = statusBar.formatTimeRemaining(bucket.resetTime);
       const circleIcon = pct > 50 ? '$(circle-large-filled)' : pct > 20 ? '$(warning)' : '$(error)';
 
@@ -138,6 +203,7 @@ async function showQuotaQuickPick() {
  * Extension deactivation
  */
 function deactivate() {
+  clearColdStartTimer();
   if (pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;
