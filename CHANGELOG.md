@@ -30,7 +30,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Multi-Window Workspace Disambiguation**: Matches candidate `language_server` processes against the active VS Code workspace folder (`--workspace_id`) when multiple IDE windows are open.
 - **Restrictive Quota Tracking**: Compares 5-hour rolling windows and weekly quota buckets within each model family and displays the most restrictive remaining percentage and countdown in the status bar.
 - **Contextual Per-Group Status Icons**: Displays dynamic status icons (`$(shield)`, `$(pulse)`, `$(warning)`) per model group based on remaining quota thresholds.
-- **Automated Open VSX Publishing**: Added GitHub Actions workflow (`.github/workflows/release.yml`) for Open VSX Trusted Publishing via OIDC.
 
 ### Changed
 - **Cross-Platform Process Discovery**: Filtered process queries directly by name (`Get-CimInstance` / `wmic` on Windows and `ps -eo` on Linux/macOS) for faster and more reliable PID and CSRF token discovery.
@@ -40,7 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.0.2] - 2026-08-11
 
 ### Changed
-- Updated publisher identifier to `decobeto` and configured official GitHub repository, homepage, and issue tracker links (`Antigravity_Model_Quota_Indicator`) for Open VSX Registry publishing.
+- Updated extension marketplace metadata and documentation links.
 
 ---
 
