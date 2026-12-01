@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.2.2] - 2026-11-30
+
+### Fixed
+- **Antigravity IDE Standalone `language_server` Discovery**: Added cross-platform discovery via `~/.gemini/antigravity/daemon/*.json` (`hub_<port>.json`) for newer Antigravity IDE builds (v2.36+) that no longer expose `--csrf_token` in process command-line arguments, while preserving automatic fallback to CLI process scanning.
+- **Faster & Subprocess-Free Connection Discovery**: Reads live daemon `httpPort` / `httpsPort` and prefers the matching protocol directly without spawning shell commands on Windows, Linux, or macOS.
+
+---
+
 ## [1.2.1] - 2026-11-03
 
 ### Changed

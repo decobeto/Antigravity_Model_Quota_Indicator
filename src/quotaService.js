@@ -1,6 +1,9 @@
 const { exec } = require('child_process');
+const fs = require('fs');
 const http = require('http');
 const https = require('https');
+const os = require('os');
+const path = require('path');
 const util = require('util');
 
 const execAsync = util.promisify(exec);
@@ -144,6 +147,50 @@ function isAntigravityBackendProcess(name, commandLine) {
 }
 
 /**
+ * Parse a daemon discovery JSON payload (e.g. ~/.gemini/antigravity/daemon/hub_<port>.json)
+ * written by modern standalone Antigravity `language_server` hub processes.
+ */
+function parseDaemonFileData(rawData, mtimeMs = 0) {
+  if (!rawData || typeof rawData !== 'object') return null;
+
+  const pid = Number(rawData.pid);
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+
+  const csrfToken = typeof rawData.csrfToken === 'string' ? rawData.csrfToken.trim() : '';
+  if (csrfToken.length < 8) return null;
+
+  const parsePort = (val) => {
+    const p = Number(val);
+    return Number.isInteger(p) && p > 0 && p <= 65535 ? p : null;
+  };
+
+  const httpPort = parsePort(rawData.httpPort);
+  const httpsPort = parsePort(rawData.httpsPort);
+  const genericPort = parsePort(rawData.port);
+
+  const ports = [];
+  for (const p of [httpPort, genericPort, httpsPort]) {
+    if (p && !ports.includes(p)) {
+      ports.push(p);
+    }
+  }
+
+  return {
+    pid,
+    ppid: null,
+    name: 'daemon',
+    commandLine: '',
+    csrfToken,
+    ports,
+    httpPort,
+    httpsPort,
+    lsVersion: typeof rawData.lsVersion === 'string' ? rawData.lsVersion : null,
+    mtimeMs: Number(mtimeMs) || 0,
+    source: 'daemon'
+  };
+}
+
+/**
  * Normalize primary RetrieveUserQuotaSummary response
  */
 function normalizeQuotaSummary(rawData) {
@@ -261,6 +308,13 @@ class QuotaService {
     this.statusTimeoutMs = options.statusTimeoutMs || 4000;
     this.probeTimeoutMs = options.probeTimeoutMs || 2500;
     this.execFn = options.execFn || ((cmd) => execAsync(cmd, EXEC_OPTIONS));
+    if (Array.isArray(options.daemonDirs)) {
+      this.daemonDirs = options.daemonDirs;
+    } else if (typeof options.daemonDir === 'string') {
+      this.daemonDirs = [options.daemonDir];
+    } else {
+      this.daemonDirs = [path.join(os.homedir(), '.gemini', 'antigravity', 'daemon')];
+    }
   }
 
   invalidateCache() {
@@ -279,6 +333,48 @@ class QuotaService {
       // EPERM means the process exists even if owned by another context
       return err && err.code === 'EPERM';
     }
+  }
+
+  /**
+   * Read live Antigravity daemon discovery JSON files (e.g. ~/.gemini/antigravity/daemon/hub_<port>.json).
+   * Newer Antigravity IDE builds (v2.36+) launch `language_server` without `--csrf_token` in argv
+   * and publish PID, ports, and CSRF token in daemon discovery files instead.
+   */
+  async getDaemonCandidates() {
+    const byPid = new Map();
+
+    for (const dir of this.daemonDirs) {
+      if (!dir) continue;
+      let entries;
+      try {
+        entries = await fs.promises.readdir(dir);
+      } catch (e) {
+        continue;
+      }
+
+      for (const fileName of entries) {
+        if (!fileName.toLowerCase().endsWith('.json')) continue;
+        const fullPath = path.join(dir, fileName);
+        try {
+          const [stat, rawText] = await Promise.all([
+            fs.promises.stat(fullPath),
+            fs.promises.readFile(fullPath, 'utf8')
+          ]);
+          const parsed = parseDaemonFileData(JSON.parse(rawText), stat.mtimeMs);
+          if (!parsed) continue;
+          if (!this.isPidAlive(parsed.pid)) continue;
+
+          const existing = byPid.get(parsed.pid);
+          if (!existing || parsed.mtimeMs >= existing.mtimeMs) {
+            byPid.set(parsed.pid, parsed);
+          }
+        } catch (e) {
+          // Ignore malformed or concurrently removed daemon files
+        }
+      }
+    }
+
+    return Array.from(byPid.values()).sort((a, b) => b.mtimeMs - a.mtimeMs);
   }
 
   /**
@@ -387,7 +483,7 @@ class QuotaService {
 
     const ranked = [];
     for (const c of candidates) {
-      const csrfToken = extractCsrfToken(c.commandLine);
+      const csrfToken = c.csrfToken || extractCsrfToken(c.commandLine);
       if (!csrfToken || !c.pid) continue;
 
       let score = 0;
@@ -397,7 +493,7 @@ class QuotaService {
       if (c.ppid && (c.ppid === process.pid || c.ppid === process.ppid)) {
         score += 50;
       }
-      if (extractCliPorts(c.commandLine).length > 0) {
+      if ((Array.isArray(c.ports) && c.ports.length > 0) || extractCliPorts(c.commandLine).length > 0) {
         score += 10;
       }
 
@@ -406,6 +502,10 @@ class QuotaService {
         ppid: c.ppid,
         commandLine: c.commandLine,
         csrfToken,
+        ports: Array.isArray(c.ports) ? c.ports : undefined,
+        httpPort: c.httpPort || null,
+        httpsPort: c.httpsPort || null,
+        source: c.source || 'process',
         score
       });
     }
@@ -418,6 +518,11 @@ class QuotaService {
    * Discover ranked candidate process info (retains discoverProcessInfo() for backward compatibility)
    */
   async discoverProcessCandidates() {
+    const daemonCandidates = await this.getDaemonCandidates();
+    if (daemonCandidates.length > 0) {
+      return daemonCandidates;
+    }
+
     const rawCandidates = await this.getCandidateProcesses();
     const ranked = this.rankCandidates(rawCandidates);
 
@@ -604,13 +709,15 @@ class QuotaService {
   }
 
   /**
-   * Probe a single port across HTTP then HTTPS using fast local GetUserStatus (fallback to Summary if 404)
+   * Probe a single port across HTTP/HTTPS using fast local GetUserStatus (fallback to Summary if 404)
    */
-  async probePort(port, token) {
+  async probePort(port, token, preferredProtocol = 'http') {
     let sawAuthError = false;
     let sawServerError = false;
+    const protocols = preferredProtocol === 'https' ? ['https', 'http'] : ['http', 'https'];
 
-    for (const protocol of ['http', 'https']) {
+    for (let i = 0; i < protocols.length; i += 1) {
+      const protocol = protocols[i];
       const statusRes = await this.makeRpcRequest(
         port,
         token,
@@ -645,12 +752,54 @@ class QuotaService {
         sawServerError = true;
       }
 
-      // Only try HTTPS if HTTP failed due to socket reset/parse mismatch or HTTP->HTTPS 400
-      const shouldTryHttps =
-        protocol === 'http' &&
+      // Only try the alternate protocol if the first failed due to socket reset/parse mismatch or 400
+      const shouldTryAlternate =
+        i === 0 &&
         (statusRes.isNetworkError || statusRes.status === 400 || statusRes.isTimeout);
-      if (!shouldTryHttps) {
+      if (!shouldTryAlternate) {
         break;
+      }
+    }
+
+    return { connected: false, sawAuthError, sawServerError };
+  }
+
+  /**
+   * Probe a list of candidate backends and cache the first working connection
+   */
+  async _probeCandidates(candidates) {
+    let sawAuthError = false;
+    let sawServerError = false;
+
+    for (const candidate of candidates) {
+      const ports = (Array.isArray(candidate.ports) && candidate.ports.length > 0)
+        ? candidate.ports
+        : await this.getListeningPorts(candidate.pid, candidate.commandLine);
+
+      for (const port of ports) {
+        const preferredProtocol =
+          candidate.httpsPort && port === candidate.httpsPort && port !== candidate.httpPort
+            ? 'https'
+            : 'http';
+        const probe = await this.probePort(port, candidate.csrfToken, preferredProtocol);
+        if (probe.connected) {
+          this.cachedPort = port;
+          this.cachedToken = candidate.csrfToken;
+          this.cachedPid = candidate.pid;
+          this.cachedProtocol = probe.protocol;
+          return {
+            connected: true,
+            connection: {
+              port,
+              token: candidate.csrfToken,
+              protocol: probe.protocol,
+              userStatusRes: probe.userStatusRes || null,
+              summaryRes: probe.summaryRes || null
+            }
+          };
+        }
+        if (probe.sawAuthError) sawAuthError = true;
+        if (probe.sawServerError) sawServerError = true;
       }
     }
 
@@ -698,30 +847,26 @@ class QuotaService {
       this.invalidateCache();
     }
 
-    // 2. Full process + port discovery across ranked candidates
+    // 2. Full process + port discovery across ranked candidates (daemon JSON first, then CLI scan)
     const candidates = await this.discoverProcessCandidates();
-    let sawAuthError = false;
-    let sawServerError = false;
+    const firstPass = await this._probeCandidates(candidates);
+    if (firstPass.connected) {
+      return firstPass.connection;
+    }
 
-    for (const candidate of candidates) {
-      const ports = await this.getListeningPorts(candidate.pid, candidate.commandLine);
-      for (const port of ports) {
-        const probe = await this.probePort(port, candidate.csrfToken);
-        if (probe.connected) {
-          this.cachedPort = port;
-          this.cachedToken = candidate.csrfToken;
-          this.cachedPid = candidate.pid;
-          this.cachedProtocol = probe.protocol;
-          return {
-            port,
-            token: candidate.csrfToken,
-            protocol: probe.protocol,
-            userStatusRes: probe.userStatusRes || null,
-            summaryRes: probe.summaryRes || null
-          };
+    let { sawAuthError, sawServerError } = firstPass;
+
+    // If daemon files existed (e.g. recycled PID) but none connected, fall back to CLI process scan
+    if (candidates.length > 0 && candidates.every(c => c.source === 'daemon')) {
+      const rawProcessCandidates = await this.getCandidateProcesses();
+      const rankedProcessCandidates = this.rankCandidates(rawProcessCandidates);
+      if (rankedProcessCandidates.length > 0) {
+        const secondPass = await this._probeCandidates(rankedProcessCandidates);
+        if (secondPass.connected) {
+          return secondPass.connection;
         }
-        if (probe.sawAuthError) sawAuthError = true;
-        if (probe.sawServerError) sawServerError = true;
+        if (secondPass.sawAuthError) sawAuthError = true;
+        if (secondPass.sawServerError) sawServerError = true;
       }
     }
 
@@ -855,6 +1000,7 @@ module.exports = {
   extractCliPorts,
   matchesWorkspace,
   isAntigravityBackendProcess,
+  parseDaemonFileData,
   normalizeQuotaSummary,
   normalizeUserStatus,
   buildQuotaFromUserStatus

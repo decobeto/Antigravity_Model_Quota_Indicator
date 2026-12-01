@@ -1,6 +1,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
 
 const {
   QuotaService,
@@ -9,6 +12,7 @@ const {
   extractCliPorts,
   matchesWorkspace,
   isAntigravityBackendProcess,
+  parseDaemonFileData,
   buildQuotaFromUserStatus
 } = require('../src/quotaService');
 
@@ -379,5 +383,146 @@ test('ensureConnectionAndStatus invalidates dead cached port on ECONNREFUSED and
     assert.equal(snapshot.userStatus.email, 'failover@example.com');
   } finally {
     await mockServer.close();
+  }
+});
+
+test('parseDaemonFileData validates hub discovery JSON payloads cleanly', () => {
+  const valid = parseDaemonFileData({
+    pid: 30468,
+    httpsPort: 63591,
+    httpPort: 63592,
+    lsVersion: '2.36.0',
+    csrfToken: '11111111-2222-3333-4444-555555555555'
+  }, 1700000000000);
+
+  assert.ok(valid);
+  assert.equal(valid.pid, 30468);
+  assert.equal(valid.httpPort, 63592);
+  assert.equal(valid.httpsPort, 63591);
+  assert.deepEqual(valid.ports, [63592, 63591]);
+  assert.equal(valid.csrfToken, '11111111-2222-3333-4444-555555555555');
+  assert.equal(valid.source, 'daemon');
+
+  assert.equal(parseDaemonFileData({ pid: 0, csrfToken: '11111111-2222' }), null);
+  assert.equal(parseDaemonFileData({ pid: 123, csrfToken: 'short' }), null);
+  assert.equal(parseDaemonFileData(null), null);
+});
+
+test('fetchQuotaSnapshot discovers modern standalone language_server via daemon JSON without spawning subprocesses', async () => {
+  const token = 'aaaaaaaa-1111-2222-3333-444444444444';
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-daemon-test-'));
+  let execCalls = 0;
+
+  const mockServer = await startMockRpcServer((req, res) => {
+    if (req.headers['x-codeium-csrf-token'] !== token) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 'unauthenticated' }));
+      return;
+    }
+
+    if (req.url.endsWith('/GetUserStatus')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ userStatus: { email: 'daemon@example.com' } }));
+      return;
+    }
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      groups: [
+        {
+          displayName: 'Gemini Models',
+          buckets: [{ displayName: '5-Hour Limit', window: '5h', remainingFraction: 0.85 }]
+        }
+      ]
+    }));
+  });
+
+  try {
+    // Stale dead-PID file
+    fs.writeFileSync(path.join(tempDir, 'hub_11111.json'), JSON.stringify({
+      pid: 99999999,
+      httpPort: 11111,
+      httpsPort: 11110,
+      csrfToken: 'deaddead-0000-0000-0000-000000000000'
+    }));
+
+    // Malformed JSON file
+    fs.writeFileSync(path.join(tempDir, 'hub_broken.json'), '{not-valid-json');
+
+    // Live daemon file pointing to mockServer
+    fs.writeFileSync(path.join(tempDir, `hub_${mockServer.port}.json`), JSON.stringify({
+      pid: process.pid,
+      httpPort: mockServer.port,
+      httpsPort: 0,
+      lsVersion: '2.36.0',
+      csrfToken: token
+    }));
+
+    const svc = new QuotaService({
+      daemonDir: tempDir,
+      execFn: async () => {
+        execCalls += 1;
+        throw new Error('Should not spawn shell subprocess when daemon JSON succeeds');
+      }
+    });
+
+    const snapshot = await svc.fetchQuotaSnapshot();
+    assert.equal(execCalls, 0);
+    assert.equal(svc.cachedPort, mockServer.port);
+    assert.equal(svc.cachedPid, process.pid);
+    assert.equal(snapshot.userStatus.email, 'daemon@example.com');
+    assert.equal(snapshot.quotaData.groups[0].buckets[0].remainingFraction, 0.85);
+  } finally {
+    await mockServer.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('ensureConnectionAndStatus falls back to CLI process scan if daemon JSON ports are unreachable', async () => {
+  const cliToken = 'bbbbbbbb-1111-2222-3333-444444444444';
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-daemon-fallback-'));
+
+  const mockServer = await startMockRpcServer((req, res) => {
+    if (req.headers['x-codeium-csrf-token'] !== cliToken) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 'unauthenticated' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      groups: [{ displayName: 'Gemini Models', buckets: [{ displayName: '5h', window: '5h', remainingFraction: 0.77 }] }],
+      userStatus: { email: 'cli-fallback@example.com' }
+    }));
+  });
+
+  try {
+    // Recycled-PID daemon file pointing to an unreachable port
+    fs.writeFileSync(path.join(tempDir, 'hub_1.json'), JSON.stringify({
+      pid: process.pid,
+      httpPort: 1,
+      httpsPort: 2,
+      csrfToken: 'stale000-0000-0000-0000-000000000000'
+    }));
+
+    const svc = new QuotaService({
+      daemonDir: tempDir,
+      probeTimeoutMs: 500,
+      statusTimeoutMs: 500
+    });
+    svc.getCandidateProcesses = async () => [{
+      pid: process.pid,
+      ppid: null,
+      name: 'agy.exe',
+      commandLine: `agy.exe --hub --hub-port=${mockServer.port} --csrf_token=${cliToken}`
+    }];
+    svc.getListeningPorts = async () => [mockServer.port];
+
+    const snapshot = await svc.fetchQuotaSnapshot();
+    assert.equal(svc.cachedPort, mockServer.port);
+    assert.equal(snapshot.userStatus.email, 'cli-fallback@example.com');
+    assert.equal(snapshot.quotaData.groups[0].buckets[0].remainingFraction, 0.77);
+  } finally {
+    await mockServer.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
